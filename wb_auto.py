@@ -8,7 +8,8 @@
   3. 签到、猫猫、活跃地图连签状态分开汇报；连签需“完成一次对话”才记录，与积分签到是两套体系；
   4. 猫猫失败不污染签到结论 —— 签到成功即整体成功；
   5. 顺带检查访问令牌剩余有效期，临近到期时在通知里提醒。
-  6. 仅早上主时段推送（WB_PUSH=1）；备份时段照常签到但静默，避免一天多条重复消息。
+  6. 仅早上主时段推送：从 GitHub 事件载荷的 schedule 字段判断本轮 cron，
+     备份时段照常签到但静默；WB_PUSH 环境变量可显式覆盖，避免一天多条重复消息。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 
@@ -453,6 +454,30 @@ def run_streak(headers, endpoint):
     return True, report
 
 
+def should_push():
+    """判断本轮是否推送消息。
+    优先级：workflow 显式 WB_PUSH > GitHub 事件载荷的 schedule 字段 > 默认推送。
+    schedule 来自 GitHub 自动注入的 GITHUB_EVENT_PATH，精确对应触发的 cron，
+    不依赖运行时间（GitHub cron 常延迟，按时间猜会误判）。
+    """
+    explicit = os.environ.get("WB_PUSH")
+    if explicit is not None:
+        return explicit != "0"
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if event_path:
+        try:
+            with open(event_path, encoding="utf-8") as f:
+                event = json.load(f)
+            schedule = event.get("schedule")
+            if schedule:
+                return str(schedule).strip() == "10 0 * * *"
+            return True  # workflow_dispatch 等无 schedule 的事件：推送
+        except Exception as e:
+            log("  事件载荷读取失败（%s: %s），按推送处理" % (type(e).__name__, e))
+            return True
+    return True  # 本地直接运行：保持原有推送行为
+
+
 def build_message(title, checkin_line, buddy_line, expiry, overall_ok, streak_line=None):
     lines = [
         "【%s】%s" % (title, "签到成功" if overall_ok else "签到未达成"),
@@ -544,9 +569,8 @@ def main():
     # 推送
     message = build_message("WorkBuddy 每日自动化", checkin_line, buddy_line, expiry, overall_ok, streak_line)
     log("=== 推送 ===")
-    # 仅早上主时段推送（workflow 按 github.event.schedule 传 WB_PUSH）。
-    # 备份时段照常签到，但静默不推送；默认 '1' 兼容本地直接运行。
-    push_enabled = os.environ.get("WB_PUSH", "1") != "0"
+    # 仅早上主时段推送；备份时段照常签到但静默，避免一天多条重复消息。
+    push_enabled = should_push()
     if push_enabled and channels:
         pushes = push_all(channels, message)
     elif not channels:

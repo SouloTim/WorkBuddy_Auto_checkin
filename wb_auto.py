@@ -8,6 +8,7 @@
   3. 签到、猫猫、活跃地图连签状态分开汇报；连签需“完成一次对话”才记录，与积分签到是两套体系；
   4. 猫猫失败不污染签到结论 —— 签到成功即整体成功；
   5. 顺带检查访问令牌剩余有效期，临近到期时在通知里提醒。
+  6. 仅早上主时段推送（WB_PUSH=1）；备份时段照常签到但静默，避免一天多条重复消息。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 
@@ -463,6 +464,8 @@ def build_message(title, checkin_line, buddy_line, expiry, overall_ok, streak_li
         lines += ["", "连签：%s" % streak_line]
     if expiry:
         lines += ["", "令牌：%s" % expiry]
+    if streak_line:
+        lines += ["", "注：积分签到与活跃地图连签是两套独立体系；积分到账不代表连签点亮。"]
     return "\n".join(lines)
 
 
@@ -541,11 +544,17 @@ def main():
     # 推送
     message = build_message("WorkBuddy 每日自动化", checkin_line, buddy_line, expiry, overall_ok, streak_line)
     log("=== 推送 ===")
-    if channels:
+    # 仅早上主时段推送（workflow 按 github.event.schedule 传 WB_PUSH）。
+    # 备份时段照常签到，但静默不推送；默认 '1' 兼容本地直接运行。
+    push_enabled = os.environ.get("WB_PUSH", "1") != "0"
+    if push_enabled and channels:
         pushes = push_all(channels, message)
-    else:
+    elif not channels:
         pushes = []
         log("  · 无推送通道，跳过")
+    else:
+        pushes = []
+        log("  · 非主时段（WB_PUSH=0），本轮静默，不推送")
 
     result = {
         "checkin": {"ok": checkin_ok, **checkin},
@@ -561,7 +570,9 @@ def main():
     result_file = os.environ.get("WB_RESULT_FILE")
     if result_file:
         try:
-            if not channels:
+            if not push_enabled:
+                push_line = "非主时段，本轮静默（签到仍已执行）"
+            elif not channels:
                 push_line = "未配置推送通道"
             else:
                 push_line = "；".join(

@@ -5,7 +5,7 @@
 设计要点：
   1. 一次运行把签到与派猫都做掉；
   2. 先领已到家的旅行积分，再判断能否派新一趟；今日名额已用则不派；
-  3. 签到与猫猫状态分开汇报；
+  3. 签到、猫猫、活跃地图连签状态分开汇报；连签需“完成一次对话”才记录，与积分签到是两套体系；
   4. 猫猫失败不污染签到结论 —— 签到成功即整体成功；
   5. 顺带检查访问令牌剩余有效期，临近到期时在通知里提醒。
 
@@ -428,13 +428,39 @@ def send_pushplus(token, text):
     return False, "PushPlus返回 code=%s %s" % (body.get("code", "未知"), body.get("msg", ""))
 
 
-def build_message(title, checkin_line, buddy_line, expiry, overall_ok):
+def run_streak(headers, endpoint):
+    """活跃地图连签状态（只读）：需“完成一次对话”才记录，与积分签到是两套体系。
+    失败不抛异常，返回 (ok, report)，由调用方决定是否并入推送。"""
+    code, body = get(endpoint + "/v2/activity/growth/streak", headers)
+    if not api_ok(code, body):
+        return False, "连签状态查询失败（HTTP %s）" % code
+    data = unwrap(body)
+    sk = data.get("streak") or {}
+    cards = data.get("makeup_cards") or {}
+    days = as_int(sk.get("days"), 0)
+    month_total = as_int(sk.get("month_total_days"), 0)
+    tier = sk.get("next_tier") or "?"
+    remain = sk.get("next_tier_remaining")
+    balance = as_int(cards.get("balance"), 0)
+    if days <= 0:
+        report = "连签已断（需完成一次对话才会重新记录）"
+    else:
+        report = "连签 %s 天 · 本月 %s 天" % (days, month_total)
+        if remain is not None:
+            report += " · 距 %s 档还差 %s 天" % (tier, remain)
+    report += " · 补签卡 %s" % balance
+    return True, report
+
+
+def build_message(title, checkin_line, buddy_line, expiry, overall_ok, streak_line=None):
     lines = [
         "【%s】%s" % (title, "签到成功" if overall_ok else "签到未达成"),
         "",
         "签到：%s" % checkin_line,
         "猫猫：%s" % buddy_line,
     ]
+    if streak_line:
+        lines += ["", "连签：%s" % streak_line]
     if expiry:
         lines += ["", "令牌：%s" % expiry]
     return "\n".join(lines)
@@ -493,6 +519,15 @@ def main():
         buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
     log("  结论：%s" % buddy.get("report", ""))
 
+    # 连签状态（只读，独立于积分签到；失败不影响整体结论）
+    log("=== 3/3 活跃地图连签 ===")
+    try:
+        streak_ok, streak_report = run_streak(headers, endpoint)
+    except Exception as e:
+        streak_ok, streak_report = False, "连签模块异常（%s: %s）" % (type(e).__name__, e)
+    log("  结论：%s" % streak_report)
+    streak_line = ("📅 " if streak_ok else "⚠️ ") + streak_report
+
     # 整体成败只看签到：签到成功即成功
     overall_ok = checkin_ok
     checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
@@ -504,7 +539,7 @@ def main():
         log("  [令牌] %s" % expiry)
 
     # 推送
-    message = build_message("WorkBuddy 每日自动化", checkin_line, buddy_line, expiry, overall_ok)
+    message = build_message("WorkBuddy 每日自动化", checkin_line, buddy_line, expiry, overall_ok, streak_line)
     log("=== 推送 ===")
     if channels:
         pushes = push_all(channels, message)
@@ -515,6 +550,7 @@ def main():
     result = {
         "checkin": {"ok": checkin_ok, **checkin},
         "buddy": {k: v for k, v in buddy.items() if k != "notes"},
+        "streak": {"ok": streak_ok, "report": streak_report},
         "expiry": expiry,
         "push": pushes,
         "overall_ok": overall_ok,
@@ -535,6 +571,7 @@ def main():
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
                 f.write("| 签到 | %s |\n" % checkin_line)
                 f.write("| 猫猫旅行 | %s |\n" % buddy_line)
+                f.write("| 活跃地图连签 | %s |\n" % streak_line)
                 f.write("| 令牌有效期 | %s |\n" % (expiry or "无法解析"))
                 f.write("| 推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
